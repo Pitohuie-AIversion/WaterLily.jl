@@ -1,5 +1,7 @@
+abstract type AbstractPoisson{T,S,V} end
+
 """
-    Poisson{N,M}
+    Poisson{T::Float, S<:AbstractArray{T,D}, V<:AbstractArray{T,D+1}, P<:NTuple}
 
 Composite type for conservative variable coefficient Poisson equations:
 
@@ -9,16 +11,15 @@ The resulting linear system is
 
     Ax = [L+D+L']x = z
 
-where A is symmetric, block-tridiagonal and extremely sparse. Moreover, 
+where A is symmetric, block-tridiagonal and extremely sparse. Moreover,
 `D[I]=-∑ᵢ(L[I,i]+L'[I,i])`. This means matrix storage, multiplication,
-ect can be easily implemented and optimized without external libraries.
+etc. can be easily implemented and optimized without external libraries.
 
 To help iteratively solve the system above, the Poisson structure holds
 helper arrays for `inv(D)`, the error `ϵ`, and residual `r=z-Ax`. An iterative
 solution method then estimates the error `ϵ=̃A⁻¹r` and increments `x+=ϵ`, `r-=Aϵ`.
 """
-abstract type AbstractPoisson{T,S,V} end
-struct Poisson{T,S<:AbstractArray{T},V<:AbstractArray{T}} <: AbstractPoisson{T,S,V}
+struct Poisson{T,S<:AbstractArray{T},V<:AbstractArray{T},P<:NTuple} <: AbstractPoisson{T,S,V}
     L :: V # Lower diagonal coefficients
     D :: S # Diagonal coefficients
     iD :: S # 1/Diagonal
@@ -27,21 +28,18 @@ struct Poisson{T,S<:AbstractArray{T},V<:AbstractArray{T}} <: AbstractPoisson{T,S
     r :: S # residual
     z :: S # source
     n :: Vector{Int16} # pressure solver iterations
-    perdir :: NTuple # direction of periodic boundary condition
+    perdir :: P # direction of periodic boundary condition
     function Poisson(x::AbstractArray{T},L::AbstractArray{T},z::AbstractArray{T};perdir=()) where T
         @assert axes(x) == axes(z) && axes(x) == Base.front(axes(L)) && last(axes(L)) == eachindex(axes(x))
-        r = similar(x); fill!(r,0)
-        ϵ,D,iD = copy(r),copy(r),copy(r)
+        r,ϵ,D,iD = ntuple(_->zeros_on(get_backend(x),T,size(x)),4)
         set_diag!(D,iD,L)
-        new{T,typeof(x),typeof(L)}(L,D,iD,x,ϵ,r,z,[],perdir)
+        new{T,typeof(x),typeof(L),typeof(perdir)}(L,D,iD,x,ϵ,r,z,[],perdir)
     end
 end
 
-using ForwardDiff: Dual,Tag
-Base.eps(::Type{D}) where D<:Dual{Tag{G,T}} where {G,T} = eps(T)
 function set_diag!(D,iD,L)
     @inside D[I] = diag(I,L)
-    @inside iD[I] = abs2(D[I])<2eps(eltype(D)) ? 0. : inv(D[I])
+    @inside iD[I] = iszero(D[I]) ? D[I] : inv(D[I])
 end
 update!(p::Poisson) = set_diag!(p.D,p.iD,p.L)
 
@@ -52,11 +50,17 @@ update!(p::Poisson) = set_diag!(p.D,p.iD,p.L)
     end
     return s
 end
+# Solid fraction 1+diag/2d, except a domain face zeroed by `BC!` takes the opposite face's value
+@fastmath @inline δv(L,I::CartesianIndex{d}) where d = 1-sum(_tuple_inl(Val(d)) do i
+    a,b = @inbounds L[I,i],L[I+δ(i,I),i]
+    I.I[i] ∈ (2,size(L,i)-1) && iszero(a*b) ? max(a,b) : (a+b)/2
+end)/d
+@inline project_source(I,u,V,L) = div(I,u)-δv(L,I)*div(I,V) # flow divergence, not BDIM-ϵ stretching
 
 """
     mult!(p::Poisson,x)
 
-Efficient function for Poisson matrix-vector multiplication. 
+Efficient function for Poisson matrix-vector multiplication.
 Fills `p.z = p.A x` with 0 in the ghost cells.
 """
 function mult!(p::Poisson,x)
@@ -67,9 +71,9 @@ function mult!(p::Poisson,x)
     return p.z
 end
 @fastmath @inline function mult(I::CartesianIndex{d},L,D,x) where {d}
-    s = @inbounds(x[I]*D[I])
+    s = zero(eltype(L))
     for i in 1:d
-        s += @inbounds(x[I-δ(i,I)]*L[I,i]+x[I+δ(i,I)]*L[I+δ(i,I),i])
+        s += @inbounds(L[I,i]*(x[I-δ(i,I)]-x[I])+L[I+δ(i,I),i]*(x[I+δ(i,I)]-x[I]))
     end
     return s
 end
@@ -77,50 +81,95 @@ end
 """
     residual!(p::Poisson)
 
-Computes the resiual `r = z-Ax` and corrects it such that
+Computes the residual `r = z-Ax` and corrects it such that
 `r = 0` if `iD==0` which ensures local satisfiability
-    and 
+    and
 `sum(r) = 0` which ensures global satisfiability.
 
-The global correction is done by adjusting all points uniformly, 
+The global correction is done by adjusting all points uniformly,
 minimizing the local effect. Other approaches are possible.
 
 Note: These corrections mean `x` is not strictly solving `Ax=z`, but
 without the corrections, no solution exists.
 """
-function residual!(p::Poisson) 
+function residual!(p::Poisson)
     perBC!(p.x,p.perdir)
-    @inside p.r[I] = ifelse(p.iD[I]==0,0,p.z[I]-mult(I,p.L,p.D,p.x))
-    s = sum(p.r)/length(inside(p.r))
+    @inside p.r[I] = ifelse(p.iD[I]==0,zero(eltype(p.r)),p.z[I]-mult(I,p.L,p.D,p.x))
+    s = sum(p.r)/count(!iszero,p.iD) # only solved rows absorb the imbalance
     abs(s) <= 2eps(eltype(s)) && return
-    @inside p.r[I] = p.r[I]-s
+    @inside p.r[I] = ifelse(p.iD[I]==0,zero(eltype(p.r)),p.r[I]-s)
 end
 
-function increment!(p::Poisson) 
+function increment!(p::Poisson{T};ω=1) where {T}
     perBC!(p.ϵ,p.perdir)
-    @loop (p.r[I] = p.r[I]-mult(I,p.L,p.D,p.ϵ);
-           p.x[I] = p.x[I]+p.ϵ[I]) over I ∈ inside(p.x)
+    @loop (p.r[I] = p.r[I]-ω*mult(I,p.L,p.D,p.ϵ);
+           p.x[I] = p.x[I]+ω*p.ϵ[I]) over I ∈ inside(p.x)
 end
 """
     Jacobi!(p::Poisson; it=1)
 
-Jacobi smoother run `it` times. 
-Note: This runs for general backends, but is _very_ slow to converge.
+Jacobi smoother. Runs `it` iterations with relaxation parameter `ω` scaling the deferred corrections in `increment!`.
+Note: This runs for general backends but converges _very_ slowly.
 """
-@fastmath Jacobi!(p;it=1) = for _ ∈ 1:it
+@fastmath Jacobi!(p;it=1,ω=1) = for _ ∈ 1:it
     @inside p.ϵ[I] = p.r[I]*p.iD[I]
-    increment!(p)
+    increment!(p;ω)
+end
+
+@fastmath @inline function gauss(I::CartesianIndex{d},r,L,iD,x) where {d}
+    s = @inbounds(r[I])
+    for i in 1:d
+        s -= @inbounds(x[I-δ(i,I)]*L[I,i] + x[I+δ(i,I)]*L[I+δ(i,I),i])
+    end
+    return s*@inbounds(iD[I])
+end
+
+@inline function gauss_rb(x,r,L,iD,k₀,Iv::CartesianIndex{d}) where {d}
+    i = 2*Iv.I[1] - 1 - (sum(Base.tail(Iv.I)) + k₀) % 2 # double the first index and shift for red-black indexing
+    I = CartesianIndex(ntuple( j-> j==1 ? i : Iv.I[j], d))
+    i < size(x,1) && (x[I] = gauss(I,r,L,iD,x)) # with an odd size, the last cell is a ghost for one colour
+end
+
+@inline function half_range(x::AbstractArray{T,N}) where{T,N} # every interior cell of both colours, halved along the first dimension
+    return CartesianIndices(ntuple( i-> i==1 ? (2:cld(size(x,i),2)) : (2:size(x,i)-1), N)) # so a colour's cells along a line have stride 2
+end
+
+"""
+    GaussSeidelRB!(p::Poisson;it=4, ω=1)
+
+Red-black Gauss-Seidel smoother. Runs `it` iterations; a complete red-black cycle requires `it` to be even.
+`ω` under-/over-relaxes the solution through scaling the deferred corrections in `increment!`.
+Note: This performs best on GPU configurations and is the default smoother.
+"""
+function GaussSeidelRB!(p::Poisson{T};it=4, ω=1) where {T}
+    @inside p.ϵ[I] = p.r[I]*p.iD[I]  # initialize ϵ
+    perBC!(p.ϵ,p.perdir)
+    for i ∈ 1:it
+        @loop gauss_rb(p.ϵ,p.r,p.L,p.iD,i,I) over I ∈ half_range(p.ϵ)
+    end
+    increment!(p;ω) # increment solution and residual
 end
 
 using LinearAlgebra: ⋅
+import AcceleratedKernels as AK
+"""
+    perdot(a,b,perdir)
+
+Apply dot product to the inner cells of two _scalar_ fields, assuming zero values in ghost cell when using Neumann BC.
+"""
+perdot(a,b,::Tuple{}) = a⋅b
+perdot(a,b,perdir,R=inside(a)) = perdot(get_backend(a),a,b,R)
+perdot(::CPU,a,b,R) = sum(@inbounds(a[I]*b[I]) for I ∈ R)
+perdot(B::Backend,a,b,R) = AK.mapreduce(I->@inbounds(a[I]*b[I]),+,R;backend=B) # reduces over the indices, no views
+
 """
     pcg!(p::Poisson; it=6)
 
-Conjugate-Gradient smoother with Jacobi preditioning. Runs at most `it` iterations, 
+Conjugate-Gradient smoother with Jacobi predictioning. Runs at most `it` iterations,
 but will exit early if the Gram-Schmidt update parameter `|α| < 1%` or `|r D⁻¹ r| < 1e-8`.
-Note: This runs for general backends and is the default smoother.
+Note: This runs for general backends.
 """
-function pcg!(p::Poisson{T};it=6) where T
+function pcg!(p::Poisson{T};it=6,kwargs...) where T
     x,r,ϵ,z = p.x,p.r,p.ϵ,p.z
     @inside z[I] = ϵ[I] = r[I]*p.iD[I]
     rho = r⋅z
@@ -128,7 +177,7 @@ function pcg!(p::Poisson{T};it=6) where T
     for i in 1:it
         perBC!(ϵ,p.perdir)
         @inside z[I] = mult(I,p.L,p.D,ϵ)
-        alpha = rho/(z⋅ϵ)
+        alpha = rho/perdot(z,ϵ,p.perdir)
         (abs(alpha)<1e-2 || abs(alpha)>1e2) && return # alpha should be O(1)
         @loop (x[I] += alpha*ϵ[I];
                r[I] -= alpha*z[I]) over I ∈ inside(x)
@@ -141,13 +190,32 @@ function pcg!(p::Poisson{T};it=6) where T
         rho = rho2
     end
 end
-smooth!(p) = pcg!(p)
-
-L₂(p::Poisson) = p.r ⋅ p.r # special method since outside(p.r)≡0
-L∞(p::Poisson) = maximum(abs,p.r)
 
 """
-    solver!(A::Poisson;log,tol,itmx)
+    L₂(a,R=inside(a))
+
+Squared L₂ norm of array `a` over `R`, which excludes the ghost cells by default.
+"""
+L₂(a,R::CartesianIndices=inside(a)) = L₂(get_backend(a),a,R)
+L₂(::CPU,a,R) = sum(abs2,@inbounds(a[I]) for I ∈ R)
+L₂(B::Backend,a,R) = AK.mapreduce(I->abs2(@inbounds(a[I])),+,R;backend=B)
+L₂(p::Poisson) = p.r ⋅ p.r # special method since outside(p.r)≡0
+L₁(p::Poisson) = sum(abs,p.r) # special method since outside(p.r)≡0
+L∞(p::Poisson) = maximum(abs,p.r)
+"""
+    L₁L∞(p::Poisson)
+
+Returns the L₁(p) and L∞(p) norms of the `p::Poisson` residual `r`.
+"""
+L₁L∞(p::Poisson) = L₁L∞(get_backend(p.r),p.r)
+L₁L∞(::CPU,r) = (sum(abs,r),maximum(abs,r))
+L₁L∞(::Backend,r) = AK.mapreduce(x->(abs(x),abs(x)),(a,b)->(a[1]+b[1],max(a[2],b[2])),r;init=(zero(eltype(r)),zero(eltype(r))))
+
+# mean residual  Σ|r|/N < tol/10   ⟺   L₁(p)=Σ|r| < (tol/10)·N
+l1n_tol(p::AbstractPoisson, tol) = (Float64(tol)/10) * length(inside(p.r))
+
+"""
+    solver!(A::Poisson;tol=2e-3,itmx=1e3)
 
 Approximate iterative solver for the Poisson matrix equation `Ax=b`.
 
@@ -155,17 +223,21 @@ Approximate iterative solver for the Poisson matrix equation `Ax=b`.
   - `A.x`: Solution vector. Can start with an initial guess.
   - `A.z`: Right-Hand-Side vector. Will be overwritten!
   - `A.n[end]`: stores the number of iterations performed.
-  - `log`: If `true`, this function returns a vector holding the `L₂`-norm of the residual at each iteration.
-  - `tol`: Convergence tolerance on the `L₂`-norm residual.
+  - `tol`: Grid-independent max-norm (worst-cell) tolerance `max|r| < tol`. This is the
+        knob to tune: on refined grids the mean residual clears `tol/10` with margin, so
+        the max-norm is the binding constraint — lower `tol` for tighter divergence.
+        Convergence also requires the mean residual `Σ|r|/N < tol/10` (same units as the
+        max-norm, no hidden exponents: the bulk sits 10× below the cap).
   - `itmx`: Maximum number of iterations.
 """
-function solver!(p::Poisson;tol=1e-4,itmx=1e3)
-    residual!(p); r₂ = L₂(p)
-    nᵖ=0; @log ", $nᵖ, $(L∞(p)), $r₂\n"
+function solver!(p::Poisson;tol=2e-3,itmx=1e3)
+    r₁tol = l1n_tol(p, tol); r∞tol = tol
+    residual!(p); r₁, r∞ = L₁L∞(p)
+    nᵖ=0; @log ", $nᵖ, $r∞, $r₁\n"
     while nᵖ<itmx
-        smooth!(p); r₂ = L₂(p); nᵖ+=1
-        @log ", $nᵖ, $(L∞(p)), $r₂\n"
-        r₂<tol && break
+        pcg!(p); r₁, r∞ = L₁L∞(p); nᵖ+=1
+        @log ", $nᵖ, $r∞, $r₁\n"
+        (r₁<r₁tol && r∞<r∞tol) && break
     end
     perBC!(p.x,p.perdir)
     push!(p.n,nᵖ)

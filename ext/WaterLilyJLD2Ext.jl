@@ -2,19 +2,20 @@ module WaterLilyJLD2Ext
 
 using JLD2, WaterLily
 import WaterLily: save!, load!
+using WaterLily: SVector, loc, interp, CFL
 
 """
-    save!(fname, flow::Flow; dir="./")
+    save!(fname, sim::AbstractSimulation; dir="./")
 
-Save the `flow::Flow` pressure, velocity, and time steps arrays into a JLD2-formatted binary file (HDF5 compatible).
+Save the flow pressure and velocity arrays, the time `t` and the number of time steps `it` into a JLD2-formatted binary file (HDF5 compatible).
 """
-save!(fname, flow::Flow; dir="./") = jldsave(
+save!(fname::String, sim::AbstractSimulation; dir="./") = jldsave(
     joinpath(dir, fname);
-    p=Array(flow.p),
-    u=Array(flow.u),
-    Δt=flow.Δt
+    p=Array(sim.flow.p),
+    u=Array(sim.flow.u),
+    t=sim.clock.t,
+    it=sim.clock.it
 )
-save!(fname::String, sim::AbstractSimulation; dir="./") = save!(fname, sim.flow; dir)
 
 """
     save!(fname, meanflow::MeanFlow; dir="./")
@@ -25,48 +26,59 @@ save!(fname, meanflow::MeanFlow; dir="./") = jldsave(
     joinpath(dir, fname);
     P=Array(meanflow.P),
     U=Array(meanflow.U),
-    UU=Array(meanflow.UU),
+    UU=isnothing(meanflow.UU) ? nothing : Array(meanflow.UU),
     t=meanflow.t
 )
 
 """
-    load!(flow::Flow; kwargs...)
+    load!(sim::AbstractSimulation; fname="WaterLily.jld2", dir="./", scale=1)
 
-Load pressure, velocity, and time steps arrays from a JLD2-formatted binary file.
-Keyword arguments considered are `fname="WaterLily.jld2"` and `dir="./"`.
+Load pressure, velocity, time and number of time steps from a JLD2-formatted binary file, interpolated
+onto the grid of `sim.flow` when its resolution is `scale` times the stored one or its domain is larger.
 """
-function load!(flow::Flow; kwargs...)
-    fname = get(Dict(kwargs), :fname, "WaterLily.jld2")
-    dir = get(Dict(kwargs), :dir, "./")
-    obj = jldopen(joinpath(dir, fname))
-    @assert size(flow.p) == size(obj["p"]) "Simulation size does not match the size of the JLD2-stored simulation."
-    f = typeof(flow.p).name.wrapper
-    flow.p .= obj["p"] |> f
-    flow.u .= obj["u"] |> f
-    empty!(flow.Δt)
-    push!(flow.Δt, obj["Δt"]...)
-    close(obj)
+function load!(sim::AbstractSimulation, ::Val{:jld2}; fname="WaterLily.jld2", dir="./", scale=1, kwargs...)
+    flow = sim.flow
+    jldopen(joinpath(dir, fname)) do obj
+        sz, p = size(flow.p), obj["p"]
+        check_sizes(sz, size(p), scale)
+        regrid!(flow.p, p, sz, scale)
+        regrid!(flow.u, obj["u"], sz, scale)
+        Δt = CFL(flow)
+        sim.clock = typeof(sim.clock)(scale*obj["t"], obj["it"], Δt, Δt)
+    end
+    sim
 end
-load!(sim::AbstractSimulation, ::Val{:jld2}; kwargs...) = load!(sim.flow; kwargs...)
-
 
 """
-    load!(meanflow::MeanFlow; kwargs...)
+    load!(meanflow::MeanFlow; fname="WaterLilyMean.jld2", dir="./", scale=1)
 
-Load time-averaged pressure, velocity, velocity-square, and time arrays from a JLD2-formatted binary file.
-Keyword arguments considered are `fname="WaterLilyMean.jld2"` and `dir="./"`.
+Load time-averaged pressure, velocity, velocity-square, and time arrays from a JLD2-formatted binary file,
+interpolated as in `load!(flow::AbstractFlow)`.
 """
-function load!(meanflow::MeanFlow; kwargs...)
-    fname = get(Dict(kwargs), :fname, "WaterLilyMean.jld2")
-    dir = get(Dict(kwargs), :dir, "./")
-    obj = jldopen(joinpath(dir, fname))
-    @assert size(meanflow.P) == size(obj["P"]) "Simulation size does not match the size of the JLD2-stored simulation."
-    f = typeof(meanflow.P).name.wrapper
-    meanflow.P .= obj["P"] |> f
-    meanflow.U .= obj["U"] |> f
-    empty!(meanflow.t)
-    push!(meanflow.t, obj["t"]...)
-    close(obj)
+function load!(meanflow::MeanFlow; fname="WaterLilyMean.jld2", dir="./", scale=1, kwargs...)
+    jldopen(joinpath(dir, fname)) do obj
+        sz, P = size(meanflow.P), obj["P"]
+        check_sizes(sz, size(P), scale)
+        regrid!(meanflow.P, P, sz, scale)
+        regrid!(meanflow.U, obj["U"], sz, scale)
+        isnothing(meanflow.UU) || regrid!(meanflow.UU, obj["UU"], sz, scale)
+        empty!(meanflow.t)
+        push!(meanflow.t, (scale .* obj["t"])...)
+    end
+    meanflow
+end
+check_sizes(a, b, s) = s == 1 && a != b && @warn "Saved grid size $b differs from request size $a; interpolating."
+
+function regrid!(a, b, sz, scale)
+    size(a) == size(b) && scale == 1 && return copyto!(a, b)
+    T, N = eltype(a), length(sz)
+    b = copyto!(similar(a, size(b)), b)
+    for c in CartesianIndices(size(b)[N+1:end])
+        s, r = SVector{N,T}(count(==(d), Tuple(c))/2max(1, length(c)) for d in 1:N), inv(T(scale))
+        x(I) = (loc(0, I, eltype(s)) - s) * r + s
+        view(a, ntuple(_ -> :, N)..., c) .= interp.(x.(CartesianIndices(sz)), Ref(view(b, ntuple(_ -> :, N)..., c)))
+    end
+    a
 end
 
 end # module

@@ -4,10 +4,6 @@ using StaticArrays
 
 Immersed body Abstract Type. Any `AbstractBody` subtype must implement
 
-    d = sdf(body::AbstractBody, x, t=0)
-
-and
-
     d,n,V = measure(body::AbstractBody, x, t=0, fastd²=Inf)
 
 where `d` is the signed distance from `x` to the body at time `t`,
@@ -16,7 +12,7 @@ A fast-approximate method can return `≈d,zero(x),zero(x)` if `d^2>fastd²`.
 """
 abstract type AbstractBody end
 """
-    measure!(flow::Flow, body::AbstractBody; t=0, ϵ=1)
+    measure!(flow::AbstractFlow, body::AbstractBody; t=0, ϵ=1)
 
 Queries the body geometry to fill the arrays:
 
@@ -24,17 +20,28 @@ Queries the body geometry to fill the arrays:
 - `flow.μ₁`, First kernel moment scaled by the body normal
 - `flow.V`,  Body velocity
 
-at time `t` using an immersion kernel of size `ϵ`.
+at time `t` using an immersion kernel of size `ϵ`. The velocity is only filled within a narrow band
+of size `2+ϵ` around the body. This function also fills `flow.σ` with the signed distance function.
+`t` is converted to the element type of the flow.
 
 See Maertens & Weymouth, doi:[10.1016/j.cma.2014.09.007](https://doi.org/10.1016/j.cma.2014.09.007).
 """
-function measure!(a::Flow{N,T},body::AbstractBody;t=zero(T),ϵ=1) where {N,T}
-    a.V .= zero(T); a.μ₀ .= one(T); a.μ₁ .= zero(T); d²=(2+ϵ)^2
+function measure!(a::AbstractFlow{N,T},body::AbstractBody;t=zero(T),ϵ=1) where {N,T}
+    d²,tₜ=T(2+ϵ)^2,convert(T,t)
+    # define kernel functions to reset and remeasure the fields
+    @inline function clear!(μ₀,μ₁,V,I)
+        for i ∈ 1:N
+            V[I,i] = zero(T); μ₀[I,i] = one(T)
+            for j ∈ 1:N
+                μ₁[I,i,j] = zero(T)
+            end
+        end
+    end
     @fastmath @inline function fill!(μ₀,μ₁,V,d,I)
-        d[I] = sdf(body,loc(0,I,T),t,fastd²=d²)
         if d[I]^2<d²
             for i ∈ 1:N
-                dᵢ,nᵢ,Vᵢ = measure(body,loc(i,I,T),t,fastd²=d²)
+                dᵢ,nᵢ,Vᵢ = measure(body,loc(i,I,T),tₜ,fastd²=d²)
+                dᵢ = abs(dᵢ) ≤ 0.5 ? dᵢ : copysign(dᵢ,d[I]) # enforce sign consistency
                 V[I,i] = Vᵢ[i]
                 μ₀[I,i] = WaterLily.μ₀(dᵢ,ϵ)
                 for j ∈ 1:N
@@ -47,25 +54,38 @@ function measure!(a::Flow{N,T},body::AbstractBody;t=zero(T),ϵ=1) where {N,T}
             end
         end
     end
-    @loop fill!(a.μ₀,a.μ₁,a.V,a.σ,I) over I ∈ inside(a.p)
+    # loop the kernels, measure the sdf and udpate the BCs
+    @loop clear!(a.μ₀,a.μ₁,a.V,I) over I ∈ bbox(body,inside(a.p))
+    measure_sdf!(a.σ, body, tₜ; fastd²=d²)
+    @loop fill!(a.μ₀,a.μ₁,a.V,a.σ,I) over I ∈ bbox(body,inside(a.p))
     BC!(a.μ₀,zeros(SVector{N,T}),false,a.perdir) # BC on μ₀, don't fill normal component yet
     BC!(a.V ,zeros(SVector{N,T}),a.exitBC,a.perdir)
 end
 
 # Convolution kernel and its moments
-@fastmath kern(d) = 0.5+0.5cos(π*d)
-@fastmath kern₀(d) = 0.5+0.5d+0.5sin(π*d)/π
-@fastmath kern₁(d) = 0.25*(1-d^2)-0.5*(d*sin(π*d)+(1+cos(π*d))/π)/π
+@fastmath kern(d) = (1+cospi(d))/2
+@fastmath kern₀(d::T) where T = (1+d+sinpi(d)/T(π))/2
+@fastmath kern₁(d::T) where T = (1-d^2)/4-(d*sinpi(d)+(1+cospi(d))/T(π))/2T(π)
 
-μ₀(d,ϵ) = kern₀(clamp(d/ϵ,-1,1))
+# Kernel moments truncated at -1+√eps to bound 1/μ₀ in the fluid
+μ₀(d,ϵ) = d/ϵ<-1+√eps(d) ? zero(d) : d≥ϵ ? one(d) : kern₀(d/ϵ)
 μ₁(d,ϵ) = ϵ*kern₁(clamp(d/ϵ,-1,1))
 
 """
-    measure_sdf!(a::AbstractArray, body::AbstractBody, t=0)
+    d = sdf(a::AbstractBody,x,t=0;fastd²=0)
 
-Uses `sdf(body,x,t)` to fill `a`.
+Measure only the distance. Defaults to fastd²=0 for quick evaluation.
 """
-measure_sdf!(a::AbstractArray,body::AbstractBody,t=0;kwargs...) = @inside a[I] = sdf(body,loc(0,I,eltype(a)),t;kwargs...)
+sdf(body::AbstractBody,x,t=0;fastd²=0) = measure(body,x,t;fastd²)[1]
+
+@inline bbox(body::AbstractBody,R) = R
+
+"""
+    measure_sdf!(a::AbstractArray, body::AbstractBody, t=0; fastd²=0)
+
+Uses `sdf(body,x,t)` to fill `a`. Defaults to fastd²=0 for quick evaluation.
+"""
+measure_sdf!(a::AbstractArray{T},body::AbstractBody,t=zero(T);fastd²=zero(T)) where T = @inside a[I] = sdf(body,loc(0,I,eltype(a)),t;fastd²)
 
 """
     NoBody
@@ -73,4 +93,35 @@ measure_sdf!(a::AbstractArray,body::AbstractBody,t=0;kwargs...) = @inside a[I] =
 Use for a simulation without a body.
 """
 struct NoBody <: AbstractBody end
-function measure!(a::Flow,body::NoBody;t=0,ϵ=1) end
+measure(::NoBody,x::AbstractVector,args...;kwargs...)=(Inf,zero(x),zero(x))
+function measure!(::AbstractFlow,::NoBody;kwargs...) end # skip measure! entirely
+
+"""
+    SetBody
+
+Body defined as a lazy set operation on two `AbstractBody`s.
+The operations are only evaluated when `measure`d. `body.map` is the map shared by both parts.
+"""
+struct SetBody{O<:Function,Ta<:AbstractBody,Tb<:AbstractBody} <: AbstractBody
+    op::O
+    a::Ta
+    b::Tb
+end
+
+# Lazy constructors
+Base.:∪(a::AbstractBody, b::AbstractBody) = SetBody(min,a,b)
+Base.:+(a::AbstractBody, b::AbstractBody) = a ∪ b
+Base.:∩(a::AbstractBody, b::AbstractBody) = SetBody(max,a,b)
+Base.:-(a::AbstractBody) = SetBody(-,a,NoBody())
+Base.:-(a::AbstractBody, b::AbstractBody) = a ∩ (-b)
+
+Base.getproperty(b::SetBody,s::Symbol) = s===:map ? sharedmap(b.a.map,b.b.map) : getfield(b,s)
+Base.getproperty(b::NoBody,s::Symbol) = s===:map ? nothing : getfield(b,s)
+sharedmap(a,::Nothing) = a
+sharedmap(a,b) = a==b ? a : throw(ArgumentError("SetBody parts have different maps"))
+
+# Measurements
+function measure(body::SetBody,x::AbstractVector{T},t;fastd²=T(Inf)) where T
+    body.op(measure(body.a,x,t;fastd²),measure(body.b,x,t;fastd²)) # can't mapreduce within GPU kernel
+end
+measure(body::SetBody{typeof(-)},x::AbstractVector{T},t;fastd²=T(Inf)) where T = ((d,n,V) = measure(body.a,x,t;fastd²); (-d,-n,V))

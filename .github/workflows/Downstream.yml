@@ -1,0 +1,84 @@
+# Runs the tests of packages that build on WaterLily's internal functions against this
+# version of WaterLily, so a change that breaks them shows up in the PR.
+name: Downstream
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/Downstream.yml'
+      - 'ext/**'
+      - 'src/**'
+      - 'Project.toml'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/Downstream.yml'
+      - 'ext/**'
+      - 'src/**'
+      - 'Project.toml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # `[skip downstream]` (any case) in the head commit message or the PR title skips the tests of a
+  # ready PR, e.g. one with breaking changes. Drafts never run them, not even with `[force CI]`.
+  check:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    name: Check for [skip downstream]
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.msg.outputs.skip }}
+    steps:
+      - id: msg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          msg=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq .commit.message)
+          if grep -qiE '\[skip [^]]*downstream[^]]*\]' <<< "$msg"$'\n'"$TITLE"; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+  test:
+    needs: check
+    # also runs when the check was skipped (push, manual run) or failed
+    if: ${{ !cancelled() && github.event.pull_request.draft == false && needs.check.outputs.skip != 'true' }}
+    name: ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - LilyPad.jl
+          - BiotSavartBCs.jl
+          - WaterLilyNarrowBand.jl
+          - ParametricBodies.jl
+          - WaterLilyMeshBodies.jl
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Check out the downstream package
+        # its default branch, so that a break shows up before the package's next release
+        uses: actions/checkout@v7
+        with:
+          repository: WaterLily-jl/${{ matrix.package }}
+          path: downstream
+      - name: Use this WaterLily in the downstream environment
+        shell: julia --color=yes --project=downstream {0}
+        run: |
+          using Pkg
+          Pkg.develop(PackageSpec(path="."))
+          Pkg.update()
+      - name: Run the downstream tests
+        shell: julia --color=yes --project=downstream {0}
+        run: |
+          using Pkg
+          Pkg.test(coverage=false)
+        env:
+          JULIA_NUM_THREADS: 2 # the test process inherits it; WaterLily warns when KernelAbstractions runs on one thread
